@@ -3,12 +3,14 @@
  */
 
 #include <sys/wait.h>
+#include <sys/stat.h>
 #include <locale.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <X11/Xatom.h>
 #include <X11/keysym.h>
@@ -70,10 +72,12 @@ typedef struct {
 
 typedef struct {
 	int x, y, w, h;
+	int dw, dh;
 	XftColor norm[ColLast];
 	XftColor sel[ColLast];
 	XftColor urg[ColLast];
 	Drawable drawable;
+	XftDraw *xftdraw;
 	GC gc;
 	struct {
 		int ascent;
@@ -87,12 +91,14 @@ typedef struct {
 	char name[256];
 	Window win;
 	int tabx;
+	int w, h;
 	Bool urgent;
 	Bool closed;
   pid_t pid;
   pid_t spid; /// shell pid
   pid_t cpid; /// child pid running inside shell
   char summary[4096];
+  struct timespec summary_ts;
 } Client;
 
 /* function declarations */
@@ -144,12 +150,13 @@ static void toggle(const Arg *arg);
 static void unmanage(int c);
 static void unmapnotify(const XEvent *e);
 static void updatenumlockmask(void);
-static void updatetitle(int c);
+static void updatetitle(int c, Bool redraw);
 static int xerror(Display *dpy, XErrorEvent *ee);
 static void xsettitle(Window w, const char *str);
 
 static pid_t get_client_pid(Window w);
-static void update_client_summary(Client* c);
+static void update_client_summary(Client* c, Bool force);
+static void requestdrawbar(void);
 
 /* variables */
 static int screen;
@@ -200,6 +207,9 @@ char *argv0;
 
 static uid_t uid = 0;
 static Bool update_summary = True;
+static Bool in_event_loop = False;
+static Bool bar_dirty = False;
+static char cur_wintitle[256];
 
 /* configuration, allows nested code to access above variables */
 #include "config.h"
@@ -273,6 +283,10 @@ cleanup(void)
 	free(clients);
 	clients = NULL;
 
+	if (dc.xftdraw) {
+		XftDrawDestroy(dc.xftdraw);
+		dc.xftdraw = NULL;
+	}
 	XFreePixmap(dpy, dc.drawable);
 	XFreeGC(dpy, dc.gc);
 	XDestroyWindow(dpy, win);
@@ -299,15 +313,21 @@ void
 configurenotify(const XEvent *e)
 {
 	const XConfigureEvent *ev = &e->xconfigure;
+	XEvent next;
+	int nw = ev->width, nh = ev->height;
 
-	if (ev->window == win && (ev->width != ww || ev->height != wh)) {
-		ww = ev->width;
-		wh = ev->height;
-		if (ww > 0 && wh > 0) {
-			XFreePixmap(dpy, dc.drawable);
-			dc.drawable = XCreatePixmap(dpy, root, ww, wh,
-			              DefaultDepth(dpy, screen));
-		}
+	if (ev->window != win)
+		return;
+
+	/* Coalesce queued ConfigureNotify events during interactive resize. */
+	while (XCheckTypedWindowEvent(dpy, win, ConfigureNotify, &next)) {
+		nw = next.xconfigure.width;
+		nh = next.xconfigure.height;
+	}
+
+	if (nw != ww || nh != wh) {
+		ww = nw;
+		wh = nh;
 
 		if (!obh && (wh <= bh)) {
 			obh = bh;
@@ -317,9 +337,20 @@ configurenotify(const XEvent *e)
 			obh = 0;
 		}
 
+		/* Only allocate bar-height pixmap (ww x bh), not full window height. */
+		if (ww > 0 && bh > 0 && (ww != dc.dw || bh != dc.dh)) {
+			XFreePixmap(dpy, dc.drawable);
+			dc.drawable = XCreatePixmap(dpy, root, ww, bh,
+			              DefaultDepth(dpy, screen));
+			dc.dw = ww;
+			dc.dh = bh;
+			if (dc.xftdraw)
+				XftDrawChange(dc.xftdraw, dc.drawable);
+		}
+
 		if (sel > -1)
 			resize(sel, ww, wh - bh);
-		XSync(dpy, False);
+		requestdrawbar();
 	}
 }
 
@@ -447,12 +478,23 @@ die(const char *errstr, ...)
 }
 
 void
+requestdrawbar(void)
+{
+	if (in_event_loop)
+		bar_dirty = True;
+	else
+		drawbar();
+}
+
+void
 drawbar(void)
 {
 	XftColor *col;
 	int c, cc, fc, width;
 	char *name = NULL;
-  char summary[4096] = {'\0'};
+	const char *label;
+
+	bar_dirty = False;
 
 	/* Nothing valid to draw into; skip to avoid BadDrawable on X_CopyArea. */
 	if (ww <= 0 || bh <= 0)
@@ -463,8 +505,10 @@ drawbar(void)
 		dc.w = ww;
 		XFetchName(dpy, win, &name);
 		drawtext(name ? name : "", dc.norm);
+		if (name)
+			XFree(name);
 		XCopyArea(dpy, dc.drawable, win, dc.gc, 0, 0, ww, bh, 0, 0);
-		XSync(dpy, False);
+		XFlush(dpy);
 
 		return;
 	}
@@ -498,38 +542,52 @@ drawbar(void)
 		} else {
 			col = clients[c]->urgent ? dc.urg : dc.norm;
 		}
-		drawtext(clients[c]->name, col);
-    
-    update_client_summary(clients[c]);
-		drawtext(clients[c]->summary, col);
+		update_client_summary(clients[c], False);
+		label = clients[c]->summary[0] ? clients[c]->summary : clients[c]->name;
+		drawtext(label, col);
 		dc.x += dc.w;
 		clients[c]->tabx = dc.x;
 	}
 	XCopyArea(dpy, dc.drawable, win, dc.gc, 0, 0, ww, bh, 0, 0);
-	XSync(dpy, False);
+	XFlush(dpy);
 }
 
 void
 drawtext(const char *text, XftColor col[ColLast])
 {
-	int i, j, x, y, h, len, olen;
+	int i, j, x, y, h, len, olen, maxw;
 	char buf[256];
-	XftDraw *d;
 	XRectangle r = { dc.x, dc.y, dc.w, dc.h };
 
 	XSetForeground(dpy, dc.gc, col[ColBG].pixel);
 	XFillRectangles(dpy, dc.drawable, dc.gc, &r, 1);
-	if (!text)
+	if (!text || !*text)
 		return;
 
 	olen = strlen(text);
 	h = dc.font.ascent + dc.font.descent;
 	y = dc.y + (dc.h / 2) - (h / 2) + dc.font.ascent;
 	x = dc.x + (h / 2);
+	maxw = dc.w - h;
+	if (maxw <= 0)
+		return;
 
-	/* shorten text if necessary */
-	for (len = MIN(olen, sizeof(buf));
-		len && textnw(text, len) > dc.w - h; len--);
+	/* Shorten text if necessary using binary search instead of O(N) calls. */
+	len = MIN(olen, (int)sizeof(buf));
+	if (textnw(text, len) > maxw) {
+		int lo = 0, hi = len;
+		while (lo < hi) {
+			int mid = lo + (hi - lo + 1) / 2;
+			if (textnw(text, mid) <= maxw)
+				lo = mid;
+			else
+				hi = mid - 1;
+		}
+		len = lo;
+		/* Do not split a multi-byte UTF-8 sequence. */
+		while (len > 0 && ((unsigned char)text[len] & 0xC0) == 0x80)
+			len--;
+	}
 
 	if (!len)
 		return;
@@ -541,9 +599,7 @@ drawtext(const char *text, XftColor col[ColLast])
 			;
 	}
 
-	d = XftDrawCreate(dpy, dc.drawable, DefaultVisual(dpy, screen), DefaultColormap(dpy, screen));
-	XftDrawStringUtf8(d, &col[ColFG], dc.font.xfont, x, y, (XftChar8 *) buf, len);
-	XftDrawDestroy(d);
+	XftDrawStringUtf8(dc.xftdraw, &col[ColFG], dc.font.xfont, x, y, (XftChar8 *) buf, len);
 }
 
 void *
@@ -572,7 +628,7 @@ expose(const XEvent *e)
 	const XExposeEvent *ev = &e->xexpose;
 
 	if (ev->count == 0 && win == ev->window)
-		drawbar();
+		requestdrawbar();
 }
 
 void
@@ -598,7 +654,8 @@ focus(int c)
 	if (c < 0 || c >= nclients)
 		return;
 
-	resize(c, ww, wh - bh);
+	if (clients[c]->w != ww || clients[c]->h != wh - bh)
+		resize(c, ww, wh - bh);
 	XRaiseWindow(dpy, clients[c]->win);
 	XSetInputFocus(dpy, clients[c]->win, RevertToParent, CurrentTime);
 	sendxembed(c, XEMBED_FOCUS_IN, XEMBED_FOCUS_CURRENT, 0, 0);
@@ -628,8 +685,7 @@ focus(int c)
 		}
 	}
 
-	drawbar();
-	XSync(dpy, False);
+	requestdrawbar();
 }
 
 void
@@ -857,7 +913,6 @@ manage(Window w)
 		XReparentWindow(dpy, w, win, 0, bh);
 		XSelectInput(dpy, w, PropertyChangeMask |
 		             StructureNotifyMask | EnterWindowMask);
-		XSync(dpy, False);
 
 		for (i = 0; i < LENGTH(keys); i++) {
 			if ((code = XKeysymToKeycode(dpy, keys[i].keysym))) {
@@ -871,6 +926,8 @@ manage(Window w)
 
 		c = ecalloc(1, sizeof *c);
 		c->win = w;
+		c->w = -1;
+		c->h = -1;
     c->pid = get_client_pid(w);
     c->spid = -1;
     c->cpid = -1;
@@ -897,7 +954,7 @@ manage(Window w)
 			        sizeof(Client *) * (nclients - nextpos - 1));
 
 		clients[nextpos] = c;
-		updatetitle(nextpos);
+		updatetitle(nextpos, False);
 
 		XLowerWindow(dpy, w);
 		XMapWindow(dpy, w);
@@ -912,8 +969,6 @@ manage(Window w)
 		e.xclient.data.l[3] = win;
 		e.xclient.data.l[4] = 0;
 		XSendEvent(dpy, root, False, NoEventMask, &e);
-
-		XSync(dpy, False);
 
 		/* Adjust sel before focus does set it to lastsel. */
 		if (sel >= nextpos)
@@ -972,7 +1027,7 @@ movetab(const Arg *arg)
 	clients[c] = new;
 	sel = c;
 
-	drawbar();
+	requestdrawbar();
 }
 
 void
@@ -1012,7 +1067,7 @@ propertynotify(const XEvent *e)
 					/* if no switch should be performed,
 					 * mark tab as urgent */
 					clients[c]->urgent = True;
-					drawbar();
+					requestdrawbar();
 				}
 			}
 			if (wmh && !(wmh->flags & XUrgencyHint)) {
@@ -1025,7 +1080,7 @@ propertynotify(const XEvent *e)
 		XFree(wmh);
 	} else if (ev->state != PropertyDelete && ev->atom == XA_WM_NAME &&
 	           (c = getclient(ev->window)) > -1) {
-		updatetitle(c);
+		updatetitle(c, True);
 	}
 }
 
@@ -1050,6 +1105,8 @@ resize(int c, int w, int h)
 	XConfigureWindow(dpy, clients[c]->win, CWY | CWWidth | CWHeight, &wc);
 	XSendEvent(dpy, clients[c]->win, False, StructureNotifyMask,
 	           (XEvent *)&ce);
+	clients[c]->w = w;
+	clients[c]->h = h;
 }
 
 void
@@ -1058,8 +1115,10 @@ rotate(const Arg *arg)
   update_summary = False;
 	int nsel = -1;
 
-	if (sel < 0)
+	if (sel < 0) {
+		update_summary = True;
 		return;
+	}
 
 	if (arg->i == 0) {
 		if (lastsel > -1)
@@ -1082,16 +1141,21 @@ run(void)
 	XEvent ev;
 
 	/* main event loop */
-	XSync(dpy, False);
 	drawbar();
 	if (doinitspawn == True)
 		spawn(NULL);
 
+	in_event_loop = True;
 	while (running) {
 		XNextEvent(dpy, &ev);
-		if (handler[ev.type])
-			(handler[ev.type])(&ev); /* call handler */
+		do {
+			if (handler[ev.type])
+				(handler[ev.type])(&ev); /* call handler */
+		} while (running && XPending(dpy) && (XNextEvent(dpy, &ev), 1));
+		if (running && bar_dirty)
+			drawbar();
 	}
+	in_event_loop = False;
 }
 
 void
@@ -1207,8 +1271,12 @@ setup(void)
 	dc.sel[ColFG] = getcolor(selfgcolor);
 	dc.urg[ColBG] = getcolor(urgbgcolor);
 	dc.urg[ColFG] = getcolor(urgfgcolor);
-	dc.drawable = XCreatePixmap(dpy, root, ww, wh,
+	dc.dw = MAX(ww, 1);
+	dc.dh = MAX(bh, 1);
+	dc.drawable = XCreatePixmap(dpy, root, dc.dw, dc.dh,
 	                            DefaultDepth(dpy, screen));
+	dc.xftdraw = XftDrawCreate(dpy, dc.drawable, DefaultVisual(dpy, screen),
+	                           DefaultColormap(dpy, screen));
 	dc.gc = XCreateGC(dpy, root, 0, 0);
 
 	win = XCreateSimpleWindow(dpy, root, wx, wy, ww, wh, 0,
@@ -1316,6 +1384,7 @@ spawnpid(const Arg *arg)
 		perror(" failed");
 		exit(0);
 	}
+	return pid;
 }
 
 int
@@ -1336,8 +1405,7 @@ void
 unmanage(int c)
 {
 	if (c < 0 || c >= nclients) {
-		drawbar();
-		XSync(dpy, False);
+		requestdrawbar();
 		return;
 	}
 
@@ -1369,6 +1437,7 @@ unmanage(int c)
 			running = False;
 		else if (fillagain && running)
 			spawn(NULL);
+		requestdrawbar();
 	} else {
 		if (lastsel >= nclients)
 			lastsel = nclients - 1;
@@ -1386,9 +1455,6 @@ unmanage(int c)
 			focus(sel);
 		}
 	}
-
-	drawbar();
-	XSync(dpy, False);
 }
 
 void
@@ -1420,15 +1486,29 @@ updatenumlockmask(void)
 }
 
 void
-updatetitle(int c)
+updatetitle(int c, Bool redraw)
 {
-	if (!gettextprop(clients[c]->win, wmatom[WMName], clients[c]->name,
-	    sizeof(clients[c]->name)))
-		gettextprop(clients[c]->win, XA_WM_NAME, clients[c]->name,
-		            sizeof(clients[c]->name));
+	char newname[sizeof(clients[c]->name)];
+	char oldsummary[sizeof(clients[c]->summary)];
+
+	if (!gettextprop(clients[c]->win, wmatom[WMName], newname, sizeof(newname)))
+		gettextprop(clients[c]->win, XA_WM_NAME, newname, sizeof(newname));
+	if (strcmp(clients[c]->name, newname) == 0)
+		return;
+	memcpy(clients[c]->name, newname, sizeof(newname));
 	if (sel == c)
 		xsettitle(win, clients[c]->name);
-	drawbar();
+	if (!redraw)
+		return;
+	/*
+	 * Tab labels show summary when available, falling back to name. Only
+	 * redraw the bar if the visible label for this tab actually changed.
+	 */
+	strncpy(oldsummary, clients[c]->summary, sizeof(oldsummary) - 1);
+	oldsummary[sizeof(oldsummary) - 1] = '\0';
+	update_client_summary(clients[c], False);
+	if (!clients[c]->summary[0] || strcmp(oldsummary, clients[c]->summary) != 0)
+		requestdrawbar();
 }
 
 /* There's no way to check accesses to destroyed windows, thus those cases are
@@ -1466,11 +1546,18 @@ xsettitle(Window w, const char *str)
 {
 	XTextProperty xtp;
 
+	if (w == win && str && strcmp(cur_wintitle, str) == 0)
+		return;
+
 	if (XmbTextListToTextProperty(dpy, (char **)&str, 1,
 	    XUTF8StringStyle, &xtp) == Success) {
 		XSetTextProperty(dpy, w, &xtp, wmatom[WMName]);
 		XSetTextProperty(dpy, w, &xtp, XA_WM_NAME);
 		XFree(xtp.value);
+		if (w == win && str) {
+			strncpy(cur_wintitle, str, sizeof(cur_wintitle) - 1);
+			cur_wintitle[sizeof(cur_wintitle) - 1] = '\0';
+		}
 	}
 }
 
@@ -1612,7 +1699,8 @@ pid_t get_client_pid(Window w)
   unsigned char *prop;
   if (XGetWindowProperty(dpy, w, wmatom[WMPID], 0, 1, False, XA_CARDINAL,
         &actualType, &actualFormat, &nitems, &bytesAfter, &prop) == Success && prop) {
-    pid = *((pid_t *)prop);
+    if (nitems > 0)
+      pid = (pid_t)(*((unsigned long *)prop));
     XFree(prop);
   }
   return pid;
@@ -1639,7 +1727,7 @@ is_ppid_match(const char* f, pid_t ppid)
   Bool match = False;
   FILE* fp = fopen(f, "r");
   if (fp == NULL) {
-    return -1;
+    return False;
   }
   
   size_t MAX_LEN = 4096;
@@ -1657,7 +1745,7 @@ is_ppid_match(const char* f, pid_t ppid)
     }
     if (strncmp(buffer+startpos, "PPid:", 5) == 0) {
       pid_t line_pid = 0;
-      for (size_t i=startpos+5;;++i) {
+      for (size_t i=startpos+5; i < MAX_LEN && buffer[i] != '\0'; ++i) {
         char d = buffer[i];
         if (d == '\n' || d == '\r') {
           if (line_pid == ppid) {
@@ -1816,8 +1904,14 @@ find_child_cmd(pid_t ppid, char* cmd, pid_t* cpid, pid_t* shellpid)
 static char* 
 getcwd_by_pid(pid_t pid) {
   char buf[32];
+  char path[PATH_MAX];
+  ssize_t n;
   snprintf(buf, sizeof buf, "/proc/%d/cwd", pid);
-  return realpath(buf, NULL);
+  n = readlink(buf, path, sizeof(path) - 1);
+  if (n <= 0)
+    return NULL;
+  path[n] = '\0';
+  return strdup(path);
 }
 
 static void 
@@ -1930,9 +2024,18 @@ get_child_summary(pid_t cpid, char* summary)
 }
 
 void 
-update_client_summary(Client* c)
+update_client_summary(Client* c, Bool force)
 {
   if (update_summary == True) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (!force && c->summary_ts.tv_sec != 0) {
+      long elapsed_ms = (now.tv_sec - c->summary_ts.tv_sec) * 1000L +
+                        (now.tv_nsec - c->summary_ts.tv_nsec) / 1000000L;
+      if (elapsed_ms >= 0 && elapsed_ms < 250)
+        return;
+    }
+    c->summary_ts = now;
     if (is_cached_cpid_valid(c->spid, c->pid) == False) {
       get_client_summary_raw(c->pid, c->summary, &(c->spid), &(c->cpid));
     } else if (is_cached_cpid_valid(c->cpid, c->spid) == False) {
@@ -1948,8 +2051,5 @@ update_client_summary(Client* c)
     } else {
       //printf("DEBUG: spid %d and cpid %d is valid for pid %d\n", c->spid, c->cpid, c->pid);
     }
-  }
-  if (c->summary[0] == '\0') {
-    strcpy(c->summary, c->name);
   }
 }
