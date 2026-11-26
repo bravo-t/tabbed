@@ -1676,8 +1676,10 @@ is_ppid_match(const char* f, pid_t ppid)
   return match;
 }
 
-pid_t
-find_child_pid(pid_t ppid)
+/* Slow path: scan all of /proc for the lowest-PID process of ours whose
+ * parent is ppid. */
+static pid_t
+find_child_pid_scan(pid_t ppid)
 {
   char path_buffer[4096];
   struct dirent* ep;
@@ -1689,7 +1691,8 @@ find_child_pid(pid_t ppid)
         continue;
       }
       sprintf(path_buffer, "/proc/%s", ep->d_name);
-      stat(path_buffer, &path_stat);
+      if (stat(path_buffer, &path_stat) != 0)
+        continue; /* process exited meanwhile */
       if (path_stat.st_uid == uid && S_ISDIR(path_stat.st_mode)) {
         sprintf(path_buffer, "/proc/%s/status", ep->d_name);
         if (is_ppid_match(path_buffer, ppid) == True) {
@@ -1702,12 +1705,58 @@ find_child_pid(pid_t ppid)
               cpid = cpid * 10 + (d - '0');
             }
           }
+          closedir(dp);
           return cpid;
         }
       }
     }
+    closedir(dp); /* was missing: one leaked fd per call */
   }
   return -1;
+}
+
+/* The lowest-PID child of ppid that we own, or -1 (the same answer the
+ * /proc scan gives, as /proc lists PIDs in ascending order).
+ *
+ * This runs for every visible tab on every tab-bar redraw, i.e. on each
+ * title change or tab switch. Scanning /proc stat()ed every process on the
+ * host (12k on a shared server: ~75 ms per call), so read the kernel's
+ * per-thread children lists instead (/proc/PID/task/TID/children, Linux
+ * 3.5+ with CONFIG_PROC_CHILDREN) and only fall back to the scan without
+ * them. */
+pid_t
+find_child_pid(pid_t ppid)
+{
+  char path[64];
+  DIR* tasks;
+  FILE* fp;
+  struct dirent* t;
+  struct stat st;
+  pid_t best = -1;
+  long c;
+  Bool have_lists = False;
+
+  snprintf(path, sizeof path, "/proc/%d/task", (int)ppid);
+  if (!(tasks = opendir(path)))
+    return -1; /* no such process: it has no children either */
+  while ((t = readdir(tasks)) != NULL) {
+    if (t->d_name[0] < '0' || t->d_name[0] > '9')
+      continue;
+    snprintf(path, sizeof path, "/proc/%d/task/%.16s/children", (int)ppid, t->d_name);
+    if (!(fp = fopen(path, "r")))
+      continue;
+    have_lists = True;
+    while (fscanf(fp, "%ld", &c) == 1) {
+      if (best != -1 && c >= best)
+        continue;
+      snprintf(path, sizeof path, "/proc/%ld", c);
+      if (stat(path, &st) == 0 && st.st_uid == uid && S_ISDIR(st.st_mode))
+        best = (pid_t)c;
+    }
+    fclose(fp);
+  }
+  closedir(tasks);
+  return have_lists ? best : find_child_pid_scan(ppid);
 }
 
 void 
@@ -1730,6 +1779,7 @@ get_cmd_from_pid(pid_t pid, char* cmd)
       strcpy(cmd, segs[length-1]);
     }
   }
+  fclose(fp); /* was missing: one leaked fd per call */
 }
 
 static const char* popular_shell[] = {"sh", "bash", "tcsh", "csh", "zsh", "fish"};
